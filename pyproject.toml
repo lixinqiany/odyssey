@@ -1,0 +1,16 @@
+[project]
+name = "odyssey"
+version = "0.1.0"
+readme = "README.md"
+authors = [
+    { name = "lixinqiany", email = "lixinqiany@student.unimelb.edu.au" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+odyssey = "odyssey:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
