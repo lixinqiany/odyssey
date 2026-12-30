@@ -2,16 +2,30 @@ import logging
 import os
 import sys
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 import structlog
 from structlog.dev import ConsoleRenderer
 from structlog.typing import EventDict, Processor
 
+from odyssey import APP_NAME
+
+# 部署时可用同名环境变量覆盖默认值。console 只写 stderr，file 只写文件，
+# both 同时写两处。只有启用文件输出时才会创建日志目录。
+LOG_OUTPUT = "console"
+LOG_DIR = "logs"
+LOG_LEVEL = "INFO"
+
+# 主日志和错误日志分别按大小轮转。
+LOG_MAX_BYTES = 100 * 1024 * 1024  # 100 MiB
+LOG_BACKUP_COUNT = 7
+
 
 def _add_record_fields(
     _logger: object, _method_name: str, event_dict: EventDict
 ) -> EventDict:
-    """从两种日志共有的 LogRecord 中提取控制台需要的三个字段。"""
+    """从两种日志共有的 LogRecord 中提取文本输出需要的三个字段。"""
     # ProcessorFormatter 会为每条日志提供 _record，前两个参数由
     # structlog 的处理器接口规定，这里只需要第三个参数中的记录。
     record: logging.LogRecord = event_dict["_record"]
@@ -28,11 +42,8 @@ def _add_record_fields(
     return event_dict
 
 
-def _console_renderer() -> ConsoleRenderer:
+def _text_renderer(*, colors: bool) -> ConsoleRenderer:
     """按时间、级别、来源、消息和附加字段的顺序显示日志。"""
-    # 仅在 stderr 连接终端时启用颜色，避免重定向时写入 ANSI 色码。
-    # 设置非空环境变量 NO_COLOR（例如 NO_COLOR=1）也可以关闭终端颜色。
-    colors = sys.stderr.isatty() and not os.getenv("NO_COLOR")
     # structlog 的默认颜色表用小写级别名作键，转成大写以匹配 record.levelname。
     styles = ConsoleRenderer.get_default_level_styles(colors=colors)
     renderer = ConsoleRenderer(
@@ -57,8 +68,38 @@ def _console_renderer() -> ConsoleRenderer:
     return renderer
 
 
+def _file_handlers(formatter: logging.Formatter) -> list[RotatingFileHandler]:
+    """主日志记录全部事件，错误日志额外保存 ERROR 及以上事件和异常回溯。"""
+    directory = Path(os.getenv("LOG_DIR", LOG_DIR))
+    max_bytes = int(os.getenv("LOG_MAX_BYTES", LOG_MAX_BYTES))
+    backup_count = int(os.getenv("LOG_BACKUP_COUNT", LOG_BACKUP_COUNT))
+    if max_bytes <= 0 or backup_count <= 0:
+        raise ValueError("LOG_MAX_BYTES 和 LOG_BACKUP_COUNT 必须大于 0")
+
+    directory.mkdir(parents=True, exist_ok=True)
+    handlers = []
+    for filename, level in (
+        (f"{APP_NAME}.log", logging.NOTSET),
+        ("error.log", logging.ERROR),
+    ):
+        handler = RotatingFileHandler(
+            filename=directory / filename,
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+            errors="backslashreplace",
+        )
+        handler.setLevel(level)
+        handler.setFormatter(formatter)
+        handlers.append(handler)
+    return handlers
+
+
 def setup_logging() -> None:
-    """在应用入口调用一次，让 structlog 和标准库 logging 共用控制台格式。"""
+    """在应用入口统一配置 structlog 和标准库 logging。"""
+    output = os.getenv("LOG_OUTPUT", LOG_OUTPUT).strip().lower()
+    if output not in {"console", "file", "both"}:
+        raise ValueError("LOG_OUTPUT 必须是 console、file 或 both")
 
     # 两条路径各执行一次这些处理器，最后由同一个 ProcessorFormatter 渲染。
     shared_processors: list[Processor] = [
@@ -89,26 +130,37 @@ def setup_logging() -> None:
         cache_logger_on_first_use=True,
     )
 
-    formatter = structlog.stdlib.ProcessorFormatter(
-        # 只有直接使用 logging 的代码需要补跑共享处理器，例如第三方库。
-        foreign_pre_chain=shared_processors,
-        processors=[
-            # 两种来源都在这里取出时间、级别和名称。此时 _record 仍可用。
-            _add_record_fields,
-            # 移除内部字段 _record 和 _from_structlog，避免它们出现在控制台。
-            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
-            # 最后一步将事件字典渲染成一行文本，异常回溯按需另起行显示。
-            _console_renderer(),
-        ],
-    )
-    # 日志走标准错误流，标准输出留给命令行的业务结果。
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(formatter)
+    def make_formatter(*, colors: bool) -> structlog.stdlib.ProcessorFormatter:
+        return structlog.stdlib.ProcessorFormatter(
+            # 只有直接使用 logging 的代码需要补跑共享处理器，例如第三方库。
+            foreign_pre_chain=shared_processors,
+            processors=[
+                # 两种来源都在这里取出时间、级别和名称。此时 _record 仍可用。
+                _add_record_fields,
+                # 移除内部字段 _record 和 _from_structlog，避免出现在日志中。
+                structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+                # 渲染成一行文本，异常回溯按需另起行显示。
+                _text_renderer(colors=colors),
+            ],
+        )
+
+    handlers: list[logging.Handler] = []
+    if output in {"console", "both"} and sys.stderr is not None:
+        # 标准输出留给业务结果。重定向或设置非空 NO_COLOR 时禁用终端色码。
+        console = logging.StreamHandler(sys.stderr)
+        colors = sys.stderr.isatty() and not os.getenv("NO_COLOR")
+        console.setFormatter(make_formatter(colors=colors))
+        handlers.append(console)
+
+    if output in {"file", "both"}:
+        # 两个文件共用无终端色码的文本格式，分别维护归档序号。
+        handlers.extend(_file_handlers(make_formatter(colors=False)))
+
     logging.basicConfig(
         # 根 logger 默认接受 INFO 及以上级别，LOG_LEVEL=debug 可开启调试日志。
-        level=os.getenv("LOG    _LEVEL", "INFO").upper(),
-        # 让传播到根 logger 的日志共用上面的输出流和格式。
-        handlers=[handler],
+        level=os.getenv("LOG_LEVEL", LOG_LEVEL).strip().upper(),
+        # 如果进程关闭了 stderr 且未启用文件，避免 logging 自动创建输出流。
+        handlers=handlers or [logging.NullHandler()],
         # 替换并关闭根 logger 已有的处理器，避免重复输出。这会影响整个进程。
         force=True,
     )
