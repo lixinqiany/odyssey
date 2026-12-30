@@ -6,11 +6,31 @@ authors = [
     { name = "lixinqiany", email = "lixinqiany@student.unimelb.edu.au" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "structlog>=26.1.0",
+]
 
 [project.scripts]
-odyssey = "odyssey:main"
+odyssey = "odyssey.main:main"
 
 [build-system]
 requires = ["uv_build>=0.14.0,<0.15.0"]
 build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.5.0",
+    "ruff>=0.17.8",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src"]
+strict = true
